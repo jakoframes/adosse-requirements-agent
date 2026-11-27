@@ -15,7 +15,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from agent import AGENT_NAME, AGENT_VERSION, ui
-from agent.llm import LLMError, from_env
+from agent.llm import LLMError, OfflineLLM, from_env
 from agent.loader import load
 from agent.pipeline import Pipeline
 from agent.report import build
@@ -42,9 +42,9 @@ def main() -> int:
     ap.add_argument("--interactive", action="store_true",
                     help="задать аналитику уточняющие вопросы в консоли и учесть ответы в отчёте")
     ap.add_argument("--max-questions", type=int, default=6, help="сколько вопросов задать в интерактивном режиме")
-    ap.add_argument("--mode", choices=["principles", "classic"], default="principles",
+    ap.add_argument("--mode", choices=["principles", "classic", "offline"], default="principles",
                     help="principles — отдельный агент на каждый пункт ISO 29148 / IEEE 830 (по умолчанию); "
-                         "classic — быстрый режим, 2–4 вызова LLM")
+                         "classic — быстрый режим, 2–4 вызова LLM; offline — без ключа API, только словарь и правила")
     ap.add_argument("--principles", default="all",
                     help="какие агенты-принципы запускать: all | iso | ieee | список ID через запятую "
                          "(например ISO-5.2.5c,IEEE-4.3.4); список — python main.py --list-agents")
@@ -62,7 +62,7 @@ def main() -> int:
     ui.banner(AGENT_NAME, f"Команда Adossé · версия {version}")
 
     try:
-        llm = from_env()
+        llm = OfflineLLM() if args.mode == "offline" else from_env()
         ui.step(1, "Чтение документа", "загрузчик PDF/MD/TXT/DOCX")
         doc = load(args.input)
         ui.ok(f"«{doc.name}» — {len(doc.text):,} символов".replace(",", " ")

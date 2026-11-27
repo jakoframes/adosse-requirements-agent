@@ -136,6 +136,15 @@ def _strip_fences(text: str) -> str:
     return t[start:]
 
 
+class OfflineLLM:
+    """Заглушка для режима без ключа API: конвейер не вызывает модель, работают только правила."""
+    model = "нет (режим без ИИ)"
+    calls = input_tokens = output_tokens = 0
+
+    def generate(self, *a, **k):
+        raise LLMError("В режиме без ИИ модель не вызывается")
+
+
 def from_env() -> GeminiLLM:
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key or key.startswith("your_"):

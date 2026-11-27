@@ -55,10 +55,16 @@ class Pipeline:
         verifier = QuoteVerifier(doc.text)
 
         # ШАГ 2. Нарезка
-        ui.step(2, "Нарезка документа на отдельные требования", "агент-Разметчик, LLM")
-        split: SplitResult = self.llm.generate(prompts.BASE_SYSTEM, prompts.SPLIT_PROMPT.format(doc_block=prompts.doc_block(doc.text)),
-                                               SplitResult, "нарезка")
-        reqs = self._build_requirements(split, verifier, doc)
+        offline = self.mode == "offline"
+        if offline:
+            ui.step(2, "Режим без ИИ: нарезка, агенты-принципы и Критик пропущены", "только словарь и правила")
+            reqs = []
+        else:
+            ui.step(2, "Нарезка документа на отдельные требования", "агент-Разметчик, ИИ")
+            split: SplitResult = self.llm.generate(prompts.BASE_SYSTEM,
+                                                   prompts.SPLIT_PROMPT.format(doc_block=prompts.doc_block(doc.text)),
+                                                   SplitResult, "нарезка")
+            reqs = self._build_requirements(split, verifier, doc)
         ui.ok(f"Выделено требований: {len(reqs)}")
         not_found = [r.rid for r in reqs if not r.quote_found]
         if not_found:
@@ -79,7 +85,7 @@ class Pipeline:
         agent_stats = []
         if self.mode == "classic":
             self._classic(doc, reqs, findings)
-        else:
+        elif not offline:
             agent_stats = self._run_principles(doc, reqs, findings)
 
         # ШАГ 6. Сверка цитат, склейка дублей, Критик
@@ -89,7 +95,7 @@ class Pipeline:
         ui.ok(f"Цитаты сверены программой: отброшено как выдуманные — {dropped_q}")
         merged = merge_duplicates(findings)
         ui.ok(f"Склеено дублей (одна проблема — несколько принципов): {merged}")
-        critic = self._critic(doc, findings)
+        critic = None if offline else self._critic(doc, findings)
         dropped_c = sum(f.status == "dropped_critic" for f in findings)
         ui.ok(f"Критик отклонил ложных/дублирующих находок: {dropped_c}")
         kept = [f for f in findings if f.status == "kept"]
@@ -100,7 +106,7 @@ class Pipeline:
             a["kept"] = sum(1 for f in kept if a["pid"] in f.agents)
 
         # Интерактивное уточнение у аналитика
-        if self.interactive and kept:
+        if self.interactive and kept and not offline:
             self._ask_analyst(doc, kept)
 
         stats = {

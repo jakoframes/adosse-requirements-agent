@@ -47,12 +47,15 @@ def _finding_block(f, reqs_by_id, page_known) -> list:
     out = [f"**{f.fid}** · {SEV_ICON[f.severity]} {SEVERITY[f.severity]} · **{ALL[f.criterion][0]}** · источник: {src}", ""]
     out.append(f"- **Место:** {_where(f, reqs_by_id, page_known)}")
     if f.principles:
-        out.append(f"- **Нарушенные пункты стандартов:** {'; '.join(f.principles)}")
+        refs = f.principles if len(f.principles) <= 6 else f.principles[:6] + [f"и ещё {len(f.principles) - 6}"]
+        out.append(f"- **Нарушенные пункты стандартов:** {'; '.join(refs)}")
     for q in f.quotes:
         out.append(f"- **Цитата:** «{clean_inline(q)}»")
     out.append(f"- **Почему это дефект:** {clean_inline(f.problem)}")
-    for refs, text in f.also:
+    for refs, text in f.also[:3]:
         out.append(f"  - *Также ({_esc(refs)}):* {clean_inline(text, 400)}")
+    if len(f.also) > 3:
+        out.append(f"  - *Ещё {len(f.also) - 3} замечания о том же месте — см. приложение В.*")
     if f.suggestion:
         out.append(f"- **Предлагаемая формулировка:** {clean_inline(f.suggestion)}")
     if f.questions:
@@ -81,26 +84,49 @@ def build(result, input_path: str, model: str, version: str) -> str:
     L += [f"# Отчёт о статической проверке требований", "",
           f"> Документ: **{_esc(doc.name)}**  ", f"> Сформирован автоматически агентом {AGENT_NAME}.", ""]
 
+    # ---------- коротко: итог для того, кто читает только первый экран ----------
+    sev0 = Counter(f.severity for f in kept)
+    c0 = result.critic
+    start_ok = (c0.can_start_development if c0 else True) and sev0["critical"] == 0
+    n_q = len({clean_inline(q) for f in kept for q in f.questions})
+    L += ["## Коротко", "",
+          ("✅ **Документ можно передавать в разработку** (с учётом замечаний)." if start_ok else
+           "❌ **Начинать разработку и тестирование по документу в текущем виде нельзя.**"), "",
+          f"Требований: **{len(reqs)}** · нарушений: **{len(kept)}** "
+          f"(🔴 {sev0['critical']} / 🟠 {sev0['major']} / 🟡 {sev0['minor']}) · вопросов аналитику: **{n_q}**", ""]
+    top = _sort([f for f in kept if f.severity == "critical"])[:7]
+    if top:
+        L += ["**Исправить в первую очередь:**", ""]
+        for f in top:
+            L.append(f"- **{f.fid}** — {clean_inline(f.problem, 160)} *(цитата: «{clean_inline(f.quotes[0], 70) if f.quotes else '—'}»)*")
+        L.append("")
+    if getattr(result, "mode", "") == "offline":
+        L += ["⚠️ **Режим без ИИ:** проверены только словарь размытых формулировок и структурные правила. "
+              "Это не полный вердикт: агенты-принципы ISO 29148 / IEEE 830 и Критик не запускались.", ""]
+    L += ["Подробности — в разделах ниже; полный итог Критика — в разделе 7.", ""]
+
     # ---------- 1. паспорт ----------
     L += ["## 1. Паспорт прогона", "", "| Параметр | Значение |", "| :--- | :--- |",
           f"| Название документа | {_esc(doc.name)} |",
           f"| Входной файл | `{input_path}` ({doc.path.suffix.lstrip('.').upper()}"
           + (f", {len(doc.pages)} стр." if page_known else "") + ") |",
-          f"| Дата и время прогона | {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z (UTC%z)')} |",
-          f"| Модель | `{model}` (Google Gemini API) |",
+          f"| Дата и время прогона | {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M UTC%z')} |",
+          f"| Модель | `{model}` |",
           f"| Версия агента | `{version}` |",
-          f"| Вызовов LLM / токенов (вход/выход) | {st.get('llm_calls')} / {st.get('input_tokens')} / {st.get('output_tokens')} |",
+          f"| Вызовов ИИ / токенов вход / выход | {st.get('llm_calls')} / {st.get('input_tokens')} / {st.get('output_tokens')} |",
           f"| Длительность | {st.get('duration_s')} с |",
           f"| Режим | {'интерактивный (с вопросами аналитику)' if result.interactive else 'пакетный'}; "
-          f"{'агенты-принципы' if principles_mode else 'классический'} |",
+          f"{ {'principles': 'агенты-принципы', 'classic': 'классический', 'offline': 'без ИИ (только правила)'}.get(getattr(result, 'mode', ''), '') } |",
           ""]
-    if principles_mode:
-        L += ["Конвейер: Чтение → Нарезка (LLM) → Словарь и правила без ИИ → "
+    if getattr(result, "mode", "") == "offline":
+        L += ["Конвейер (режим без ИИ): Чтение → Словарь и правила без ИИ → Сверка цитат кодом → Отчёт.", ""]
+    elif principles_mode:
+        L += ["Конвейер: Чтение → Нарезка (ИИ) → Словарь и правила без ИИ → "
               f"{len(result.agent_stats)} агентов-принципов (по одному на пункт ISO/IEC/IEEE 29148:2018 и IEEE Std 830-1998) → "
-              "Сверка цитат кодом → Склейка дублей → Критик (LLM) → Отчёт.", ""]
+              "Сверка цитат кодом → Склейка дублей → Критик (ИИ) → Отчёт.", ""]
     else:
-        L += ["Конвейер: Чтение → Нарезка (LLM) → Правила без ИИ → Проверка каждого требования (LLM) → "
-              "Проверка набора (LLM) → Критик (сверка цитат кодом + LLM) → Отчёт.", ""]
+        L += ["Конвейер: Чтение → Нарезка (ИИ) → Правила без ИИ → Проверка каждого требования (ИИ) → "
+              "Проверка набора (ИИ) → Критик (сверка цитат кодом + ИИ) → Отчёт.", ""]
 
     # ---------- 2. нарезка ----------
     L += ["## 2. Как агент нарезал требования", "",
@@ -160,13 +186,14 @@ def build(result, input_path: str, model: str, version: str) -> str:
         lines = []
         for f in group:
             for q in f.questions:
-                key = normalize(q)[:90]
+                key = normalize(q)
                 if key in seen:
                     continue
                 seen.add(key)
                 n += 1
                 where = ", ".join(f.req_ids) or "документ"
-                line = f"{n}. **[{where} · {f.fid}]** {clean_inline(q)}"
+                ctx = f" *(цитата: «{clean_inline(f.quotes[0], 80)}»; {f.principles[0] if f.principles else ''})*" if f.quotes else ""
+                line = f"{n}. **[{where} · {f.fid}]** {clean_inline(q)}{ctx}"
                 if f.answer and clean_inline(q) == clean_inline(f.answer["question"]):
                     line += f"  \n   ↳ *Ответ аналитика:* «{clean_inline(f.answer['answer'])}»"
                 lines.append(line)
@@ -189,13 +216,16 @@ def build(result, input_path: str, model: str, version: str) -> str:
           f"| Отброшено при сверке цитат / Критиком | {st.get('dropped_quote', 0)} / {st.get('dropped_critic', 0)} |",
           f"| Склеено дублей (одна проблема — несколько пунктов) | {st.get('merged', 0)} |",
           f"| Вопросов аналитику | {n} |", ""]
-    by_ref = Counter(ref for f in kept for ref in (f.principles or [ALL[f.criterion][1]]))
+    by_ref = Counter(ref.strip() for f in kept
+                     for ref in (f.principles or ALL[f.criterion][1].split(";")) for ref in ref.split(";") if ref.strip())
     L += ["**Нарушения по пунктам стандартов** (одна находка может нарушать несколько пунктов)", "",
           "| Пункт стандарта | Нарушений |", "| :--- | ---: |"]
-    for ref, cnt in sorted(by_ref.items(), key=lambda x: (-x[1], x[0])):
+    for ref, cnt in sorted(by_ref.items(), key=lambda x: (not x[0].startswith("ISO"), x[0])):
         L.append(f"| {_esc(ref)} | {cnt} |")
     if principles_mode and result.agent_stats:
         L += ["", "**Работа агентов-принципов**", "",
+              "«Нашёл» — сколько дефектов агент выдал; «Подтверждено» — сколько вошло в отчёт (сам или склеенным в общую "
+              "находку). Разница — дубли и находки, отсеянные сверкой цитат и Критиком.", "",
               "| Агент | Пункт | Нашёл | Подтверждено после проверки |", "| :--- | :--- | ---: | ---: |"]
         for a in result.agent_stats:
             got = "ошибка: " + _esc(a["error"]) if a.get("error") else str(a["raw"])
