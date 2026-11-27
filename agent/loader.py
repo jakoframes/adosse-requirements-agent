@@ -1,7 +1,11 @@
 """Шаг 1. Чтение документа: PDF (обязательно), а также .md, .txt, .docx."""
 
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
+
+MAX_CHARS = 400_000  # ~150 страниц; больше — риск лимитов и стоимости LLM
 
 
 @dataclass
@@ -51,6 +55,11 @@ def load(path: str) -> Document:
     else:
         text = p.read_text(encoding="utf-8", errors="replace")
 
+    # невидимые символы форматирования (zero-width, bidi) прячут текст от человека, но не от модели
+    text = "".join(c for c in text if unicodedata.category(c) != "Cf" or c in "\n\t")
+    if len(text) > MAX_CHARS:
+        raise ValueError(f"Документ слишком большой ({len(text):,} символов, максимум {MAX_CHARS:,}). "
+                         "Разбейте его на части.".replace(",", " "))
     if not text.strip():
         raise ValueError("В документе не найден текст (возможно, это скан без текстового слоя).")
 

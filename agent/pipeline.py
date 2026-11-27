@@ -308,6 +308,8 @@ class Pipeline:
             v = by_id.get(f.fid)
             if v is None:
                 continue  # нет вердикта — оставляем находку
+            if not v.keep and f.type == "injection":
+                continue  # внедрённые инструкции — детерминированная находка, Критик её не отменяет
             if not v.keep:
                 f.status, f.drop_reason = "dropped_critic", clean_inline(v.reason, 300)
             else:

@@ -92,7 +92,7 @@ class QuoteVerifier:
 
 def clean_inline(s: str, limit: int = 0) -> str:
     """Одна строка без разметки — для таблиц и цитат в отчёте."""
-    s = re.sub(r"[*`|#]+", " ", s or "")
+    s = re.sub(r"[*`|#<>\[\]!]+", " ", s or "")
     s = re.sub(r"\s+", " ", s).strip()
     if limit and len(s) > limit:
         s = s[: limit - 1].rstrip() + "…"
