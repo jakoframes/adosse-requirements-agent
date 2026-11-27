@@ -1,18 +1,24 @@
-"""Конвейер агента: Чтение → Нарезка → Правила → Проверка требований →
-Проверка набора → Критик (+ сверка цитат) → [Уточнение у аналитика] → Отчёт."""
+"""Конвейер агента: Чтение → Нарезка → Правила (словарь) → Агенты-принципы (по одному на пункт
+стандарта, параллельно) → Сверка цитат → Склейка дублей → Критик → [Уточнение у аналитика] → Отчёт.
+
+Режим classic — прежний конвейер (пакетная проверка требований + проверка набора), 2–4 вызова LLM
+вместо ~25; полезен при жёстких лимитах бесплатного тарифа.
+"""
 
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
+from . import principles as P
 from . import prompts, rules, ui
-from .criteria import norm_criterion, norm_severity, SEVERITY_ORDER
-from .llm import GeminiLLM, dumps
+from .criteria import ALL, norm_criterion, norm_severity, SEVERITY_ORDER
+from .llm import LLMError, dumps
 from .loader import Document
-from .quotes import QuoteVerifier, clean_inline
-from .schemas import (AnswersResult, BatchReview, CriticResult, Finding, Requirement,
+from .quotes import QuoteVerifier, clean_inline, normalize
+from .schemas import (AnswersResult, BatchReview, CriticResult, Finding, PrincipleReview, Requirement,
                       SetReview, SplitResult)
 
-BATCH = 6  # требований в одном запросе к модели
+BATCH = 6  # требований в одном запросе к модели (режим classic)
 
 
 @dataclass
@@ -23,13 +29,19 @@ class RunResult:
     critic: CriticResult | None = None
     stats: dict = field(default_factory=dict)
     interactive: bool = False
+    mode: str = "principles"
+    agent_stats: list = field(default_factory=list)   # [{pid, name, ref, raw, kept, error}]
 
 
 class Pipeline:
-    def __init__(self, llm: GeminiLLM, interactive: bool = False, max_questions: int = 6):
+    def __init__(self, llm, interactive: bool = False, max_questions: int = 6, mode: str = "principles",
+                 principle_spec: str | None = None, workers: int = 3):
         self.llm = llm
         self.interactive = interactive
         self.max_questions = max_questions
+        self.mode = mode
+        self.principles = P.select(principle_spec)
+        self.workers = max(1, workers)
         self._fid = 0
 
     def _next_fid(self) -> str:
@@ -54,15 +66,102 @@ class Pipeline:
         findings: list[Finding] = []
 
         # ШАГ 3. Правила без ИИ
-        ui.step(3, "Детерминированные проверки без ИИ", "словарь ISO 29148 п. 5.2.7 + структурные правила")
+        ui.step(3, "Детерминированные проверки без ИИ", "словарь размытых формулировок (ISO 29148 п. 5.2.7) + структурные правила")
         hits = rules.run(doc.text)
         for h in hits:
             findings.append(self._make_finding(scope=h.scope, source="rule", criterion=h.criterion, severity=h.severity,
                                                req_ids=[], quotes=h.quotes, problem=h.problem, suggestion=h.suggestion,
-                                               questions=h.questions, type_=h.type, rule=h.rule))
+                                               questions=h.questions, type_=h.type, rule=h.rule,
+                                               principles=[h.ref] if getattr(h, "ref", "") else None))
         ui.ok(f"Правила сработали: {len(hits)}")
 
-        # ШАГ 4. Проверка каждого требования
+        agent_stats = []
+        if self.mode == "classic":
+            self._classic(doc, reqs, findings)
+        else:
+            agent_stats = self._run_principles(doc, reqs, findings)
+
+        # ШАГ 6. Сверка цитат, склейка дублей, Критик
+        ui.step(6, "Критик: сверка цитат, склейка дублей и отсев ложных срабатываний", "код + агент-Критик, LLM")
+        self._verify_quotes(findings, verifier, doc, reqs)
+        dropped_q = sum(f.status == "dropped_quote" for f in findings)
+        ui.ok(f"Цитаты сверены программой: отброшено как выдуманные — {dropped_q}")
+        merged = merge_duplicates(findings)
+        ui.ok(f"Склеено дублей (одна проблема — несколько принципов): {merged}")
+        critic = self._critic(doc, findings)
+        dropped_c = sum(f.status == "dropped_critic" for f in findings)
+        ui.ok(f"Критик отклонил ложных/дублирующих находок: {dropped_c}")
+        kept = [f for f in findings if f.status == "kept"]
+        ui.ok(f"Подтверждено находок: {len(kept)} "
+              f"(критичных: {sum(f.severity == 'critical' for f in kept)})")
+
+        for a in agent_stats:
+            a["kept"] = sum(1 for f in kept if a["pid"] in f.agents)
+
+        # Интерактивное уточнение у аналитика
+        if self.interactive and kept:
+            self._ask_analyst(doc, kept)
+
+        stats = {
+            "duration_s": round(time.time() - t0, 1),
+            "llm_calls": self.llm.calls,
+            "input_tokens": self.llm.input_tokens,
+            "output_tokens": self.llm.output_tokens,
+            "rule_hits": len(hits),
+            "dropped_quote": dropped_q,
+            "dropped_critic": dropped_c,
+            "merged": merged,
+            "agents_failed": sum(1 for a in agent_stats if a.get("error")),
+        }
+        return RunResult(doc, reqs, findings, critic, stats, self.interactive, self.mode, agent_stats)
+
+    # ------------------------------------------------------------------
+    def _run_principles(self, doc, reqs, findings) -> list:
+        ui.step(4, f"Агенты-принципы: {len(self.principles)} агентов, по одному на пункт стандарта",
+                f"ISO 29148 п. 5.2.5–5.2.7 и IEEE 830 п. 4.3, параллельно по {self.workers}")
+        listing = "\n".join(f"{r.rid} (в документе: {r.doc_id or '—'}; раздел: {r.section}): «{r.quote}»" for r in reqs)
+        known = "\n".join(f"- {clean_inline(f.problem, 140)}" for f in findings) or "—"
+        valid = {r.rid for r in reqs}
+
+        def work(p: P.Principle):
+            prompt = prompts.PRINCIPLE_PROMPT.format(principle=P.prompt_block(p),
+                                                     scope_text=prompts.SCOPE_TEXT[p.scope],
+                                                     document=doc.text, requirements=listing, known=known)
+            return self.llm.generate(prompts.BASE_SYSTEM, prompt, PrincipleReview, p.pid)
+
+        stats = {p.pid: {"pid": p.pid, "name": p.name, "ref": p.ref, "raw": 0, "kept": 0, "error": ""}
+                 for p in self.principles}
+        results = {}
+        with ThreadPoolExecutor(max_workers=self.workers) as ex:
+            futs = {ex.submit(work, p): p for p in self.principles}
+            for fut in as_completed(futs):
+                p = futs[fut]
+                try:
+                    results[p.pid] = fut.result()
+                    stats[p.pid]["raw"] = len(results[p.pid].issues)
+                    ui.ok(f"{p.ref} · {p.name}: находок {stats[p.pid]['raw']}")
+                except LLMError as e:
+                    if "GEMINI_API_KEY" in str(e):
+                        raise
+                    stats[p.pid]["error"] = clean_inline(str(e), 200)
+                    ui.warn(f"{p.ref} · {p.name}: агент не ответил — {clean_inline(str(e), 120)}")
+
+        # добавляем в порядке стандарта, чтобы ID находок были стабильны между запусками
+        for p in self.principles:
+            res = results.get(p.pid)
+            if not res:
+                continue
+            for iss in res.issues:
+                findings.append(self._make_finding(
+                    scope=p.scope, source="llm", criterion=p.criterion, severity=iss.severity,
+                    req_ids=[x.strip() for x in iss.req_ids if x.strip() in valid], quotes=iss.quotes,
+                    problem=iss.problem, suggestion=iss.suggestion, questions=iss.questions,
+                    type_=p.issue_type, principles=[p.ref], agents=[p.pid]))
+        if stats and all(s["error"] for s in stats.values()):
+            raise LLMError("Ни один агент-принцип не ответил. " + next(iter(stats.values()))["error"])
+        return [stats[p.pid] for p in self.principles]
+
+    def _classic(self, doc, reqs, findings):
         ui.step(4, "Проверка каждого требования (ISO 29148 п. 5.2.5, IEEE 830 п. 4.3)", "агент-Проверяющий, LLM")
         batches = [reqs[i:i + BATCH] for i in range(0, len(reqs), BATCH)]
         for bi, batch in enumerate(batches, 1):
@@ -86,7 +185,6 @@ class Pipeline:
                     n += 1
             ui.ok(f"Пакет {bi}/{len(batches)} ({batch[0].rid}…{batch[-1].rid}): находок {n}")
 
-        # ШАГ 5. Проверка набора
         ui.step(5, "Проверка набора требований целиком (ISO 29148 п. 5.2.6)", "агент-Системщик, LLM")
         known = "\n".join(f"- {f.req_ids or 'документ'}: {clean_inline(f.problem, 140)}" for f in findings)
         listing = "\n".join(f"{r.rid} ({r.doc_id or '—'}; {r.section}): {r.summary}" for r in reqs)
@@ -103,36 +201,9 @@ class Pipeline:
                                                type_=iss.type))
         ui.ok(f"Межтребовательных проблем: {len(sres.issues)}")
 
-        # ШАГ 6. Критик: сначала код сверяет цитаты, затем LLM убирает ложные срабатывания
-        ui.step(6, "Критик: сверка цитат с документом и отсев ложных срабатываний", "код + агент-Критик, LLM")
-        self._verify_quotes(findings, verifier, doc, reqs)
-        dropped_q = sum(f.status == "dropped_quote" for f in findings)
-        ui.ok(f"Цитаты сверены программой: отброшено как выдуманные — {dropped_q}")
-        critic = self._critic(doc, findings)
-        dropped_c = sum(f.status == "dropped_critic" for f in findings)
-        ui.ok(f"Критик отклонил ложных/дублирующих находок: {dropped_c}")
-        kept = [f for f in findings if f.status == "kept"]
-        ui.ok(f"Подтверждено находок: {len(kept)} "
-              f"(критичных: {sum(f.severity == 'critical' for f in kept)})")
-
-        # Интерактивное уточнение у аналитика
-        if self.interactive and kept:
-            self._ask_analyst(doc, kept)
-
-        stats = {
-            "duration_s": round(time.time() - t0, 1),
-            "llm_calls": self.llm.calls,
-            "input_tokens": self.llm.input_tokens,
-            "output_tokens": self.llm.output_tokens,
-            "rule_hits": len(hits),
-            "dropped_quote": dropped_q,
-            "dropped_critic": dropped_c,
-        }
-        return RunResult(doc, reqs, findings, critic, stats, self.interactive)
-
     # ------------------------------------------------------------------
     def _build_requirements(self, split: SplitResult, verifier: QuoteVerifier, doc: Document):
-        reqs, auto = [], 0
+        reqs = []
         for i, er in enumerate(split.requirements, 1):
             m = verifier.find(er.quote)
             quote = m.exact_text if m.found else er.quote
@@ -144,11 +215,15 @@ class Pipeline:
         return reqs
 
     def _make_finding(self, *, scope, source, criterion, severity, req_ids, quotes, problem, suggestion,
-                      questions, type_="", rule=""):
-        f = Finding(fid=self._next_fid(), scope=scope, source=source, criterion=norm_criterion(criterion),
-                    severity=norm_severity(severity), req_ids=list(req_ids), quotes=[q for q in quotes if q and q.strip()],
-                    problem=problem.strip(), suggestion=suggestion.strip(),
-                    questions=[q.strip() for q in questions if q and q.strip()], type=type_)
+                      questions, type_="", rule="", principles=None, agents=None):
+        crit = norm_criterion(criterion)
+        f = Finding(fid=self._next_fid(), scope=scope, source=source, criterion=crit,
+                    severity=norm_severity(severity), req_ids=list(dict.fromkeys(req_ids)),
+                    quotes=[q for q in quotes if q and q.strip()],
+                    problem=(problem or "").strip(), suggestion=(suggestion or "").strip(),
+                    questions=[q.strip() for q in questions if q and q.strip()], type=type_,
+                    principles=list(principles) if principles else [ALL[crit][1]],
+                    agents=list(agents or []))
         if rule:
             f.problem = f"[Правило: {rule}] {f.problem}"
         return f
@@ -160,14 +235,16 @@ class Pipeline:
             if m.found:
                 spans.append((m.start, m.end, r.rid))
         for f in findings:
+            if f.status != "kept":
+                continue
             verified, pages = [], []
             for q in f.quotes:
                 m = verifier.find(q)
                 if m.found:
                     verified.append(clean_inline(m.exact_text))
                     pages.append(doc.page_of(m.start))
-                    # привязка находки правила к требованию по позиции цитаты
-                    if f.source == "rule" and not f.req_ids:
+                    # привязка находки к требованию по позиции цитаты
+                    if not f.req_ids:
                         for s, e, rid in spans:
                             if s <= m.start < e or (m.start <= s and m.end >= e):
                                 f.req_ids.append(rid)
@@ -175,9 +252,9 @@ class Pipeline:
             if not verified:
                 f.status, f.drop_reason = "dropped_quote", "цитата не найдена в документе"
             else:
-                f.quotes, f.pages = verified, pages
-                # для находки правила к одному требованию — переводим в раздел требований
-                if f.source == "rule" and f.scope == "requirement" and not f.req_ids:
+                f.quotes, f.pages = list(dict.fromkeys(verified)), pages
+                # находка уровня требования без привязки к требованию — показываем в разделе набора
+                if f.scope == "requirement" and not f.req_ids:
                     f.scope = "set"
 
     def _critic(self, doc, findings) -> CriticResult | None:
@@ -185,7 +262,7 @@ class Pipeline:
         if not live:
             return None
         payload = [{"finding_id": f.fid, "источник": "правило" if f.source == "rule" else "ИИ",
-                    "требования": f.req_ids or ["документ"], "критерий": f.criterion,
+                    "требования": f.req_ids or ["документ"], "пункты стандартов": f.principles,
                     "критичность": f.severity, "цитаты": f.quotes, "проблема": f.problem} for f in live]
         res: CriticResult = self.llm.generate(prompts.BASE_SYSTEM,
                                               prompts.CRITIC_PROMPT.format(document=doc.text, findings=dumps(payload)),
@@ -228,3 +305,49 @@ class Pipeline:
                 f.answer = {"question": answers[f.fid]["вопрос"], "answer": answers[f.fid]["ответ"],
                             "status": u.status, "comment": u.comment, "new_wording": u.new_wording}
         ui.ok(f"Ответы учтены: {len(res.updates)}")
+
+
+# ----------------------------------------------------------------------
+def _overlap(a: list, b: list) -> bool:
+    """Есть ли пара цитат, где одна содержит другую (после нормализации)."""
+    na = [normalize(x) for x in a if x]
+    nb = [normalize(x) for x in b if x]
+    return any(x and y and (x in y or y in x) for x in na for y in nb)
+
+
+def merge_duplicates(findings: list) -> int:
+    """Склеивает находки разных агентов об одном и том же месте документа.
+
+    Одна и та же фраза («быстро») нарушает несколько принципов сразу: однозначность (ISO 5.2.5 c),
+    проверяемость (ISO 5.2.5 g), IEEE 830 4.3.2 и 4.3.6, языковые критерии 5.2.7. Аналитику не нужно
+    читать пять одинаковых замечаний: остаётся одна находка с перечнем всех нарушенных пунктов.
+    Склеиваются находки с одинаковым набором требований и пересекающимися цитатами. Возвращает число
+    поглощённых находок.
+    """
+    live = [f for f in findings if f.status == "kept"]
+    # главная находка — самая серьёзная; при равенстве ИИ (богаче текст), затем более ранняя
+    live.sort(key=lambda f: (SEVERITY_ORDER[f.severity], f.source == "rule", int(f.fid.split("-")[1])))
+    groups: list = []
+    absorbed = 0
+    for f in live:
+        target = None
+        for g in groups:
+            # противоречие никогда не склеивается с находками другого типа: у него две цитаты
+            if (f.type == "contradiction") != (g.type == "contradiction"):
+                continue
+            if set(g.req_ids) == set(f.req_ids) and _overlap(g.quotes, f.quotes):
+                target = g
+                break
+        if target is None:
+            groups.append(f)
+            continue
+        target.principles = list(dict.fromkeys(target.principles + f.principles))
+        target.agents = list(dict.fromkeys(target.agents + f.agents))
+        for q in f.questions:
+            if len(target.questions) < 3 and all(normalize(q)[:60] != normalize(x)[:60] for x in target.questions):
+                target.questions.append(q)
+        if f.source != target.source:
+            target.source = "rule+llm"
+        f.status, f.drop_reason = "merged", f"объединено с {target.fid}"
+        absorbed += 1
+    return absorbed

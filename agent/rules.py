@@ -56,6 +56,7 @@ class RuleHit:
     questions: list
     scope: str = "requirement"   # requirement | set
     type: str = ""
+    ref: str = ""             # пункт стандарта, на котором основано правило
 
 
 def _lines(text: str):

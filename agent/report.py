@@ -9,6 +9,7 @@ from .criteria import ALL, SEVERITY, SEVERITY_ORDER, label
 from .quotes import clean_inline, normalize
 
 SEV_ICON = {"critical": "🔴", "major": "🟠", "minor": "🟡"}
+SOURCE = {"rule": "правило (без ИИ)", "llm": "ИИ", "rule+llm": "правило + ИИ"}
 TYPE_TITLES = OrderedDict([
     ("contradiction", "Противоречия между требованиями"),
     ("gap", "Пропуски и незаполненные разделы"),
@@ -42,9 +43,11 @@ def _where(f, reqs_by_id, page_known: bool) -> str:
 
 
 def _finding_block(f, reqs_by_id, page_known) -> list:
-    src = "правило (без ИИ)" if f.source == "rule" else "ИИ"
-    out = [f"**{f.fid}** · {SEV_ICON[f.severity]} {SEVERITY[f.severity]} · **{label(f.criterion)}** · источник: {src}", ""]
+    src = SOURCE.get(f.source, f.source)
+    out = [f"**{f.fid}** · {SEV_ICON[f.severity]} {SEVERITY[f.severity]} · **{ALL[f.criterion][0]}** · источник: {src}", ""]
     out.append(f"- **Место:** {_where(f, reqs_by_id, page_known)}")
+    if f.principles:
+        out.append(f"- **Нарушенные пункты стандартов:** {'; '.join(f.principles)}")
     for q in f.quotes:
         out.append(f"- **Цитата:** «{clean_inline(q)}»")
     out.append(f"- **Почему это дефект:** {clean_inline(f.problem)}")
@@ -65,7 +68,9 @@ def build(result, input_path: str, model: str, version: str) -> str:
     doc, reqs = result.document, result.requirements
     reqs_by_id = {r.rid: r for r in reqs}
     kept = [f for f in result.findings if f.status == "kept"]
-    dropped = [f for f in result.findings if f.status != "kept"]
+    dropped = [f for f in result.findings if f.status not in ("kept", "merged")]
+    merged = [f for f in result.findings if f.status == "merged"]
+    principles_mode = getattr(result, "mode", "classic") == "principles"
     page_known = bool(doc.pages)
     st = result.stats
     L = []
@@ -84,9 +89,16 @@ def build(result, input_path: str, model: str, version: str) -> str:
           f"| Версия агента | `{version}` |",
           f"| Вызовов LLM / токенов (вход/выход) | {st.get('llm_calls')} / {st.get('input_tokens')} / {st.get('output_tokens')} |",
           f"| Длительность | {st.get('duration_s')} с |",
-          f"| Режим | {'интерактивный (с вопросами аналитику)' if result.interactive else 'пакетный'} |",
-          "", "Конвейер: Чтение → Нарезка (LLM) → Правила без ИИ → Проверка каждого требования (LLM) → "
-          "Проверка набора (LLM) → Критик (сверка цитат кодом + LLM) → Отчёт.", ""]
+          f"| Режим | {'интерактивный (с вопросами аналитику)' if result.interactive else 'пакетный'}; "
+          f"{'агенты-принципы' if principles_mode else 'классический'} |",
+          ""]
+    if principles_mode:
+        L += ["Конвейер: Чтение → Нарезка (LLM) → Словарь и правила без ИИ → "
+              f"{len(result.agent_stats)} агентов-принципов (по одному на пункт ISO/IEC/IEEE 29148:2018 и IEEE Std 830-1998) → "
+              "Сверка цитат кодом → Склейка дублей → Критик (LLM) → Отчёт.", ""]
+    else:
+        L += ["Конвейер: Чтение → Нарезка (LLM) → Правила без ИИ → Проверка каждого требования (LLM) → "
+              "Проверка набора (LLM) → Критик (сверка цитат кодом + LLM) → Отчёт.", ""]
 
     # ---------- 2. нарезка ----------
     L += ["## 2. Как агент нарезал требования", "",
@@ -170,13 +182,22 @@ def build(result, input_path: str, model: str, version: str) -> str:
           f"| — критичных 🔴 | {sev_c['critical']} |",
           f"| — существенных 🟠 | {sev_c['major']} |",
           f"| — незначительных 🟡 | {sev_c['minor']} |",
-          f"| Найдено правилами без ИИ / ИИ | {sum(f.source == 'rule' for f in kept)} / {sum(f.source == 'llm' for f in kept)} |",
+          f"| Найдено правилами без ИИ / ИИ / обоими | {sum(f.source == 'rule' for f in kept)} / "
+          f"{sum(f.source == 'llm' for f in kept)} / {sum(f.source == 'rule+llm' for f in kept)} |",
           f"| Отброшено при сверке цитат / Критиком | {st.get('dropped_quote', 0)} / {st.get('dropped_critic', 0)} |",
+          f"| Склеено дублей (одна проблема — несколько пунктов) | {st.get('merged', 0)} |",
           f"| Вопросов аналитику | {n} |", ""]
-    by_crit = Counter(f.criterion for f in kept)
-    L += ["**Нарушения по критериям**", "", "| Критерий | Нарушений |", "| :--- | ---: |"]
-    for code, cnt in by_crit.most_common():
-        L.append(f"| {label(code)} | {cnt} |")
+    by_ref = Counter(ref for f in kept for ref in (f.principles or [ALL[f.criterion][1]]))
+    L += ["**Нарушения по пунктам стандартов** (одна находка может нарушать несколько пунктов)", "",
+          "| Пункт стандарта | Нарушений |", "| :--- | ---: |"]
+    for ref, cnt in sorted(by_ref.items(), key=lambda x: (-x[1], x[0])):
+        L.append(f"| {_esc(ref)} | {cnt} |")
+    if principles_mode and result.agent_stats:
+        L += ["", "**Работа агентов-принципов**", "",
+              "| Агент | Пункт | Нашёл | Подтверждено после проверки |", "| :--- | :--- | ---: | ---: |"]
+        for a in result.agent_stats:
+            got = "ошибка: " + _esc(a["error"]) if a.get("error") else str(a["raw"])
+            L.append(f"| {_esc(a['name'])} | {_esc(a['ref'])} | {got} | {a['kept']} |")
     L += ["", "**Критичные дефекты (непроверяемые, противоречивые, неполные формулировки)**", ""]
     if not crit:
         L.append("Критичных дефектов не выявлено.")
@@ -201,10 +222,16 @@ def build(result, input_path: str, model: str, version: str) -> str:
         L.append("")
 
     # ---------- приложения ----------
-    L += ["## Приложение А. Методика", "",
-          "Каждое требование проверялось по критериям отдельного требования, набор — по критериям набора:", ""]
-    for code, (name, ref, desc) in ALL.items():
-        L.append(f"- **{name}** ({ref}) — {desc}.")
+    L += ["## Приложение А. Методика", ""]
+    if principles_mode:
+        from .principles import PRINCIPLES
+        L += ["Каждый пункт стандартов проверял отдельный агент со своим набором вопросов:", ""]
+        for p in PRINCIPLES:
+            L.append(f"- **{p.ref} — {p.name}** ({'набор' if p.scope == 'set' else 'каждое требование'}): {p.definition}")
+    else:
+        L += ["Каждое требование проверялось по критериям отдельного требования, набор — по критериям набора:", ""]
+        for code, (name, ref, desc) in ALL.items():
+            L.append(f"- **{name}** ({ref}) — {desc}.")
     L += ["", "Правила без ИИ: словарь размытых формулировок по категориям ISO 29148 п. 5.2.7, поиск заглушек и "
           "незаполненных полей, незаполненного чек-листа, отсутствия версии/даты и приоритетов, несоответствия HTTP-метода "
           "и кодов ответа, разных единиц сумм.",
@@ -214,7 +241,15 @@ def build(result, input_path: str, model: str, version: str) -> str:
         L += ["## Приложение Б. Отброшенные находки (прозрачность Критика)", "",
               "| ID | Источник | Причина | Суть |", "| :--- | :--- | :--- | :--- |"]
         for f in dropped:
-            src = "правило" if f.source == "rule" else "ИИ"
+            src = SOURCE.get(f.source, f.source)
             L.append(f"| {f.fid} | {src} | {_esc(f.drop_reason)} | {_esc(clean_inline(f.problem, 160))} |")
+        L.append("")
+    if merged:
+        L += ["## Приложение В. Склеенные дубли", "",
+              "Эти находки описывают то же место, что и основная находка; их пункты стандартов перенесены в неё.", "",
+              "| ID | Объединено с | Пункты | Суть |", "| :--- | :--- | :--- | :--- |"]
+        for f in merged:
+            L.append(f"| {f.fid} | {_esc(f.drop_reason.replace('объединено с ', ''))} | {_esc('; '.join(f.principles))} | "
+                     f"{_esc(clean_inline(f.problem, 140))} |")
         L.append("")
     return "\n".join(L)

@@ -53,6 +53,19 @@ class SetReview(BaseModel):
     issues: list[SetIssue]
 
 
+class PrincipleIssue(BaseModel):
+    req_ids: list[str] = Field(description="ID требований (R-…); пусто, если нарушение касается документа в целом")
+    quotes: list[str] = Field(description="ДОСЛОВНЫЕ фрагменты документа; для противоречия — минимум два")
+    severity: str = Field(description="critical | major | minor")
+    problem: str = Field(description="Что нарушено и почему это нарушение именно этого принципа; последствие")
+    suggestion: str = Field(description="Готовая исправленная формулировка")
+    questions: list[str] = Field(description="1–3 закрытых вопроса аналитику")
+
+
+class PrincipleReview(BaseModel):
+    issues: list[PrincipleIssue]
+
+
 class CriticVerdict(BaseModel):
     finding_id: str
     keep: bool
@@ -109,3 +122,5 @@ class Finding:
     status: str = "kept"       # kept | dropped_quote | dropped_critic
     drop_reason: str = ""
     answer: dict | None = None  # ответ аналитика в интерактивном режиме
+    principles: list = field(default_factory=list)  # пункты стандартов (ref), которые нарушены
+    agents: list = field(default_factory=list)      # ID агентов-принципов, нашедших дефект

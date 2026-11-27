@@ -7,6 +7,7 @@
 """
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -41,6 +42,19 @@ def main() -> int:
     ap.add_argument("--interactive", action="store_true",
                     help="задать аналитику уточняющие вопросы в консоли и учесть ответы в отчёте")
     ap.add_argument("--max-questions", type=int, default=6, help="сколько вопросов задать в интерактивном режиме")
+    ap.add_argument("--mode", choices=["principles", "classic"], default="principles",
+                    help="principles — отдельный агент на каждый пункт ISO 29148 / IEEE 830 (по умолчанию); "
+                         "classic — быстрый режим, 2–4 вызова LLM")
+    ap.add_argument("--principles", default="all",
+                    help="какие агенты-принципы запускать: all | iso | ieee | список ID через запятую "
+                         "(например ISO-5.2.5c,IEEE-4.3.4); список — python main.py --list-agents")
+    ap.add_argument("--workers", type=int, default=None,
+                    help="сколько агентов-принципов работают одновременно (бесплатный тариф: 2–3)")
+    if "--list-agents" in sys.argv:
+        from agent.principles import PRINCIPLES
+        for p in PRINCIPLES:
+            print(f"{p.pid:12} {p.ref:22} {'набор' if p.scope == 'set' else 'требование':10} {p.name}")
+        return 0
     args = ap.parse_args()
 
     load_dotenv(ROOT / ".env")
@@ -55,7 +69,9 @@ def main() -> int:
               + (f", {len(doc.pages)} стр. PDF" if doc.pages else ""))
         ui.info(f"Модель: {llm.model}")
 
-        result = Pipeline(llm, interactive=args.interactive, max_questions=args.max_questions).run(doc)
+        result = Pipeline(llm, interactive=args.interactive, max_questions=args.max_questions, mode=args.mode,
+                          principle_spec=args.principles,
+                          workers=args.workers or int(os.getenv("GEMINI_CONCURRENCY", "3"))).run(doc)
 
         ui.step(7, "Запись отчёта", "агент-Редактор")
         text = build(result, args.input, llm.model, version)

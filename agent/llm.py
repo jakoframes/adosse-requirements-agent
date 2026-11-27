@@ -9,6 +9,7 @@
 import json
 import os
 import re
+import threading
 import time
 
 from pydantic import BaseModel, ValidationError
@@ -37,6 +38,7 @@ class GeminiLLM:
         self.calls = 0
         self.input_tokens = 0
         self.output_tokens = 0
+        self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
     def generate(self, system: str, prompt: str, schema: type[BaseModel], label: str = "") -> BaseModel:
@@ -51,11 +53,12 @@ class GeminiLLM:
             attempt += 1
             try:
                 resp = self.client.models.generate_content(model=self.model, contents=prompt, config=config)
-                self.calls += 1
                 um = getattr(resp, "usage_metadata", None)
-                if um:
-                    self.input_tokens += um.prompt_token_count or 0
-                    self.output_tokens += (um.candidates_token_count or 0) + (getattr(um, "thoughts_token_count", 0) or 0)
+                with self._lock:
+                    self.calls += 1
+                    if um:
+                        self.input_tokens += um.prompt_token_count or 0
+                        self.output_tokens += (um.candidates_token_count or 0) + (getattr(um, "thoughts_token_count", 0) or 0)
                 parsed = getattr(resp, "parsed", None)
                 if isinstance(parsed, schema):
                     return parsed
