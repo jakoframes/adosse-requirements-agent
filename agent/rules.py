@@ -63,10 +63,14 @@ def dictionary_hits(text: str) -> list[DictHit]:
             for m in rx.finditer(line):
                 if any(a <= m.start() < b for a, b in guarded):
                     continue
-                if cat in ("comparative", "quantity_vague") and NUMBER_AFTER.match(line[m.end():]):
+                if cat in ("comparative", "quantity_vague") and (NUMBER_AFTER.match(line[m.end():])
+                                                                 or re.search(r"\d", m.group(0))):
                     continue  # «не более 10», «больше чем 5» — число задано
                 word = m.group(0).strip()
                 frag = _sentence_around(line, m.start(), m.end())
+                if cat in ("superlative", "quality_vague") and re.match(r"(?i)(максимальн|минимальн|предельн|доступност)", word) \
+                        and re.search(r"\d", line[m.end():m.end() + 40]):
+                    continue  # «Максимальная сумма — 200 000 ₸», «доступность не менее 99,9 %» — значение задано
                 key = (word.lower(), frag)
                 if key in seen or len(frag) < 8:
                     continue
@@ -80,7 +84,7 @@ def candidates(text: str) -> list[DictHit]:
     return [h for h in dictionary_hits(text) if not is_strong(h)]
 
 
-PLACEHOLDER = re.compile(r"(заполня(ются|ется)\b|\bTBD\b|\bTODO\b|не заполнен\w*|уточнить позже|\?\?\?)", re.I)
+PLACEHOLDER = re.compile(r"(\bзаполня(ются|ется)\s+(позже|потом)|\bTBD\b|\bTODO\b|не заполнен\w*|уточнить позже|\?\?\?)", re.I)
 EMPTY_FIELD = re.compile(r"^(?P<label>[^\n:|]{2,40}?)\s*[:|]\s*[—–-]\s*\.?\s*$")
 CHECKBOX = re.compile(r"Да\s*/\s*Нет")
 DATE = re.compile(r"\b(\d{1,2}[./]\d{1,2}[./]\d{2,4}|\d{4}-\d{2}-\d{2})\b")
@@ -179,7 +183,7 @@ def run(text: str) -> list[RuleHit]:
     if not DATE.search(text):
         title = next((l.strip().lstrip("#").strip() for _, l in _lines(text) if l.strip()), "")
         hits.append(RuleHit(
-            rule="Нет даты и версии документа", criterion="MODIFIABLE", severity="major",
+            rule="Нет даты и версии документа", criterion="TRACEABLE", severity="major",
             quotes=[title], scope="set", type="traceability",
             problem="В документе нет ни одной даты и номера версии — невозможно понять, актуальна ли редакция и что изменилось.",
             suggestion="Добавить в шапку номер версии, дату и историю изменений.",
