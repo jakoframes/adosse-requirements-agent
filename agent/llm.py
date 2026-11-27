@@ -17,7 +17,7 @@ from pydantic import BaseModel, ValidationError
 from . import ui
 
 DEFAULT_MODEL = "gemini-3.8-flash"
-DEFAULT_FALLBACKS = "gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-2.5-flash"
+DEFAULT_FALLBACKS = "gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite,gemma-4-26b-a4b-it"
 
 
 class LLMError(RuntimeError):
@@ -111,14 +111,18 @@ class GeminiLLM:
                     raise LLMError("Ключ GEMINI_API_KEY не принят API. Проверьте ключ в файле .env.") from e
                 retryable = code in (429, 500, 502, 503, 504) or "RESOURCE_EXHAUSTED" in msg or "UNAVAILABLE" in msg
                 overloaded = code == 503 or "UNAVAILABLE" in msg
-                if overloaded and attempt >= 2:
+                quota = code == 429 or "RESOURCE_EXHAUSTED" in msg
+                # дневная квота исчерпана (API просит ждать часами) — сразу на запасную модель
+                daily = quota and (_retry_delay(msg) or 0) > 120
+                if (overloaded and attempt >= 2) or daily:
                     # модель перегружена (high demand) — не ждём минутами, а переходим на запасную
                     with self._lock:
                         if self.model != used:
                             switched = True
                         elif self.fallbacks:
                             self.model = self.fallbacks.pop(0)
-                            ui.warn(f"Модель {used} перегружена, переключаюсь на {self.model}")
+                            why = "исчерпала дневную квоту" if daily else "перегружена"
+                            ui.warn(f"Модель {used} {why}, переключаюсь на {self.model}")
                             switched = True
                         else:
                             switched = False

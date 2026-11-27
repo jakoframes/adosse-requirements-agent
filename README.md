@@ -84,7 +84,7 @@ copy .env.example .env
 .venv\Scripts\python main.py docs\requirements.pdf reports\report.md --principles ISO-5.2.5c,IEEE-4.3.4
 ```
 
-Пример отчёта без ИИ: [`reports/sample_report_offline.md`](reports/sample_report_offline.md).
+**Официальный отчёт агента по документу кейса:** [`reports/report.md`](reports/report.md). Пример отчёта без ИИ: [`reports/sample_report_offline.md`](reports/sample_report_offline.md).
 
 Переменные `.env`: `GEMINI_MODEL`, `GEMINI_FALLBACK_MODELS` (запасные модели при 404),
 `GEMINI_CONCURRENCY` (агентов одновременно, по умолчанию 3), `GEMINI_TPM` (лимит токенов в минуту, по умолчанию 200 000).
