@@ -300,8 +300,7 @@ class Pipeline:
             return None
         res = CriticResult(
             verdicts=[v for r in results for v in r.verdicts],
-            can_start_development=all(r.can_start_development for r in results)
-            and not any(f.severity == "critical" and f.status == "kept" for f in live),
+            can_start_development=all(r.can_start_development for r in results),
             verdict_text=" ".join(r.verdict_text for r in results[:2]),
             fix_first=list(dict.fromkeys(x for r in results for x in r.fix_first))[:7])
         by_id = {v.finding_id.strip(): v for v in res.verdicts}
@@ -313,6 +312,9 @@ class Pipeline:
                 f.status, f.drop_reason = "dropped_critic", clean_inline(v.reason, 300)
             else:
                 f.severity = norm_severity(v.severity)
+        # итог считаем ПОСЛЕ вердиктов: отклонённый критичный дефект не блокирует, повышенный до critical — блокирует
+        res.can_start_development = res.can_start_development and \
+            not any(f.status == "kept" and f.severity == "critical" for f in live)
         return res
 
     def _ask_analyst(self, doc, kept):
