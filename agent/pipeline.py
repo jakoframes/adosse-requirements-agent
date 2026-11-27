@@ -300,7 +300,8 @@ class Pipeline:
             return None
         res = CriticResult(
             verdicts=[v for r in results for v in r.verdicts],
-            can_start_development=all(r.can_start_development for r in results),
+            can_start_development=all(r.can_start_development for r in results)
+            and not any(f.severity == "critical" and f.status == "kept" for f in live),
             verdict_text=" ".join(r.verdict_text for r in results[:2]),
             fix_first=list(dict.fromkeys(x for r in results for x in r.fix_first))[:7])
         by_id = {v.finding_id.strip(): v for v in res.verdicts}
@@ -367,6 +368,7 @@ def merge_duplicates(findings: list) -> int:
     live.sort(key=lambda f: (SEVERITY_ORDER[f.severity], f.source == "rule", int(f.fid.split("-")[1])))
     groups: list = []
     absorbed = 0
+    orig = {id(f): set(f.req_ids) for f in live}  # место главной находки не «растёт» при склейках
     for f in live:
         target = None
         for g in groups:
@@ -375,7 +377,11 @@ def merge_duplicates(findings: list) -> int:
                 continue
             if f.source == "rule" and g.source == "rule" and normalize(f.problem) != normalize(g.problem):
                 continue
-            same_place = (set(g.req_ids) & set(f.req_ids)) or (not g.req_ids and not f.req_ids)
+            # разные виды дефекта не склеиваются: пропуск ≠ формулировка; два разных пропуска у одного заголовка —
+            # тоже разные находки (доступность, логирование, аудит)
+            if (f.type or "") != (g.type or "") or (f.type == "gap" and normalize(g.problem)[:80] != normalize(f.problem)[:80]):
+                continue
+            same_place = (orig[id(g)] & orig[id(f)]) or (not orig[id(g)] and not orig[id(f)])
             if same_place and _overlap(g.quotes, f.quotes):
                 target = g
                 break
@@ -389,7 +395,7 @@ def merge_duplicates(findings: list) -> int:
         target.principles = list(dict.fromkeys(target.principles + f.principles))
         target.agents = list(dict.fromkeys(target.agents + f.agents))
         for q in f.questions:
-            if len(target.questions) < 3 and all(normalize(q)[:60] != normalize(x)[:60] for x in target.questions):
+            if len(target.questions) < 5 and all(normalize(q)[:60] != normalize(x)[:60] for x in target.questions):
                 target.questions.append(q)
         if f.source != target.source:
             target.source = "rule+llm"
