@@ -124,3 +124,4 @@ class Finding:
     answer: dict | None = None  # ответ аналитика в интерактивном режиме
     principles: list = field(default_factory=list)  # пункты стандартов (ref), которые нарушены
     agents: list = field(default_factory=list)      # ID агентов-принципов, нашедших дефект
+    also: list = field(default_factory=list)        # [(пункты, текст)] склеенных находок о том же месте

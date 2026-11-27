@@ -19,6 +19,7 @@ from .schemas import (AnswersResult, BatchReview, CriticResult, Finding, Princip
                       SetReview, SplitResult)
 
 BATCH = 6  # требований в одном запросе к модели (режим classic)
+CRITIC_BATCH = 30  # находок в одном запросе к Критику
 
 
 @dataclass
@@ -55,7 +56,7 @@ class Pipeline:
 
         # ШАГ 2. Нарезка
         ui.step(2, "Нарезка документа на отдельные требования", "агент-Разметчик, LLM")
-        split: SplitResult = self.llm.generate(prompts.BASE_SYSTEM, prompts.SPLIT_PROMPT.format(document=doc.text),
+        split: SplitResult = self.llm.generate(prompts.BASE_SYSTEM, prompts.SPLIT_PROMPT.format(doc_block=prompts.doc_block(doc.text)),
                                                SplitResult, "нарезка")
         reqs = self._build_requirements(split, verifier, doc)
         ui.ok(f"Выделено требований: {len(reqs)}")
@@ -119,20 +120,31 @@ class Pipeline:
     def _run_principles(self, doc, reqs, findings) -> list:
         ui.step(4, f"Агенты-принципы: {len(self.principles)} агентов, по одному на пункт стандарта",
                 f"ISO 29148 п. 5.2.5–5.2.7 и IEEE 830 п. 4.3, параллельно по {self.workers}")
-        listing = "\n".join(f"{r.rid} (в документе: {r.doc_id or '—'}; раздел: {r.section}): «{r.quote}»" for r in reqs)
-        known = "\n".join(f"- {clean_inline(f.problem, 140)}" for f in findings) or "—"
+        listing = "\n".join(f"{r.rid} (в документе: {r.doc_id or '—'}; раздел: {r.section}): «{clean_inline(r.quote, 120)}»"
+                            for r in reqs)
+        known = "\n".join(f"- [{clean_inline(f.quotes[0], 60) if f.quotes else 'документ'}] {clean_inline(f.problem, 140)}"
+                          for f in findings) or "—"
+        cands = rules.candidates(doc.text)
+        cand_block = ("\nКАНДИДАТЫ СЛОВАРЯ (слабые маркеры: местоимения, отрицания, «все», «может», пассив, сравнения). "
+                      "Для каждого реши по контексту, дефект ли это; законное употребление пропусти:\n"
+                      + "\n".join(f"- «{h.word}» ({h.category}) в «{clean_inline(h.fragment, 120)}»"
+                                  + (f" — осторожно: {clean_inline(h.fp_note, 100)}" if h.fp_note else "")
+                                  for h in cands[:80]) + "\n") if cands else ""
         valid = {r.rid for r in reqs}
+        block = prompts.doc_block(doc.text)
 
         def work(p: P.Principle):
-            prompt = prompts.PRINCIPLE_PROMPT.format(principle=P.prompt_block(p),
+            prompt = prompts.PRINCIPLE_PROMPT.format(doc_block=block, requirements=listing, known=known,
+                                                     principle=P.prompt_block(p),
                                                      scope_text=prompts.SCOPE_TEXT[p.scope],
-                                                     document=doc.text, requirements=listing, known=known)
+                                                     extra=cand_block if p.pid == "ISO-5.2.7" else "")
             return self.llm.generate(prompts.BASE_SYSTEM, prompt, PrincipleReview, p.pid)
 
         stats = {p.pid: {"pid": p.pid, "name": p.name, "ref": p.ref, "raw": 0, "kept": 0, "error": ""}
                  for p in self.principles}
         results = {}
-        with ThreadPoolExecutor(max_workers=self.workers) as ex:
+        ex = ThreadPoolExecutor(max_workers=self.workers)
+        try:
             futs = {ex.submit(work, p): p for p in self.principles}
             for fut in as_completed(futs):
                 p = futs[fut]
@@ -145,6 +157,9 @@ class Pipeline:
                         raise
                     stats[p.pid]["error"] = clean_inline(str(e), 200)
                     ui.warn(f"{p.ref} · {p.name}: агент не ответил — {clean_inline(str(e), 120)}")
+        finally:
+            # Ctrl+C или неверный ключ: не ждём очередь из 23 агентов с паузами на лимиты
+            ex.shutdown(wait=False, cancel_futures=True)
 
         # добавляем в порядке стандарта, чтобы ID находок были стабильны между запусками
         for p in self.principles:
@@ -168,7 +183,7 @@ class Pipeline:
             listing = "\n".join(f"{r.rid} (в документе: {r.doc_id or '—'}; раздел: {r.section}): «{r.quote}»" for r in batch)
             res: BatchReview = self.llm.generate(
                 prompts.BASE_SYSTEM,
-                prompts.REQ_CHECK_PROMPT.format(criteria=prompts.individual_criteria(), document=doc.text,
+                prompts.REQ_CHECK_PROMPT.format(criteria=prompts.individual_criteria(), doc_block=prompts.doc_block(doc.text),
                                                 requirements=listing),
                 BatchReview, f"проверка пакета {bi}")
             n = 0
@@ -190,7 +205,7 @@ class Pipeline:
         listing = "\n".join(f"{r.rid} ({r.doc_id or '—'}; {r.section}): {r.summary}" for r in reqs)
         sres: SetReview = self.llm.generate(
             prompts.BASE_SYSTEM,
-            prompts.SET_CHECK_PROMPT.format(criteria=prompts.set_criteria(), document=doc.text,
+            prompts.SET_CHECK_PROMPT.format(criteria=prompts.set_criteria(), doc_block=prompts.doc_block(doc.text),
                                             requirements=listing, known=known or "—"),
             SetReview, "проверка набора")
         valid = {r.rid for r in reqs}
@@ -261,12 +276,33 @@ class Pipeline:
         live = [f for f in findings if f.status == "kept"]
         if not live:
             return None
-        payload = [{"finding_id": f.fid, "источник": "правило" if f.source == "rule" else "ИИ",
-                    "требования": f.req_ids or ["документ"], "пункты стандартов": f.principles,
-                    "критичность": f.severity, "цитаты": f.quotes, "проблема": f.problem} for f in live]
-        res: CriticResult = self.llm.generate(prompts.BASE_SYSTEM,
-                                              prompts.CRITIC_PROMPT.format(document=doc.text, findings=dumps(payload)),
-                                              CriticResult, "критик")
+        # пакеты по CRITIC_BATCH находок: длинный ответ не обрежется, а соседние по месту находки
+        # (возможные дубли) попадают в один пакет
+        ordered = sorted(live, key=lambda f: (sorted(f.req_ids) or ["~"], int(f.fid.split("-")[1])))
+        parts = [ordered[i:i + CRITIC_BATCH] for i in range(0, len(ordered), CRITIC_BATCH)]
+        block = prompts.doc_block(doc.text)
+        results = []
+        for n, part in enumerate(parts, 1):
+            payload = [{"finding_id": f.fid, "источник": "правило" if f.source == "rule" else "ИИ",
+                        "требования": f.req_ids or ["документ"], "пункты стандартов": f.principles,
+                        "критичность": f.severity, "цитаты": f.quotes, "проблема": f.problem,
+                        "предложение": clean_inline(f.suggestion, 200)} for f in part]
+            try:
+                results.append(self.llm.generate(
+                    prompts.BASE_SYSTEM,
+                    prompts.CRITIC_PROMPT.format(doc_block=block, findings=dumps(payload), part=f"{n} из {len(parts)}"),
+                    CriticResult, f"критик {n}/{len(parts)}"))
+            except LLMError as e:
+                if "GEMINI_API_KEY" in str(e):
+                    raise
+                ui.warn(f"Критик (пакет {n}) не ответил — находки пакета оставлены без проверки: {clean_inline(str(e), 120)}")
+        if not results:
+            return None
+        res = CriticResult(
+            verdicts=[v for r in results for v in r.verdicts],
+            can_start_development=all(r.can_start_development for r in results),
+            verdict_text=" ".join(r.verdict_text for r in results[:2]),
+            fix_first=list(dict.fromkeys(x for r in results for x in r.fix_first))[:7])
         by_id = {v.finding_id.strip(): v for v in res.verdicts}
         for f in live:
             v = by_id.get(f.fid)
@@ -295,7 +331,7 @@ class Pipeline:
             ui.info("Ответов нет — вопросы останутся открытыми в отчёте.")
             return
         res: AnswersResult = self.llm.generate(prompts.BASE_SYSTEM,
-                                               prompts.ANSWERS_PROMPT.format(document=doc.text, qa=dumps(qa)),
+                                               prompts.ANSWERS_PROMPT.format(doc_block=prompts.doc_block(doc.text), qa=dumps(qa)),
                                                AnswersResult, "учёт ответов")
         by_id = {f.fid: f for f in kept}
         answers = {x["finding_id"]: x for x in qa}
@@ -321,8 +357,10 @@ def merge_duplicates(findings: list) -> int:
     Одна и та же фраза («быстро») нарушает несколько принципов сразу: однозначность (ISO 5.2.5 c),
     проверяемость (ISO 5.2.5 g), IEEE 830 4.3.2 и 4.3.6, языковые критерии 5.2.7. Аналитику не нужно
     читать пять одинаковых замечаний: остаётся одна находка с перечнем всех нарушенных пунктов.
-    Склеиваются находки с одинаковым набором требований и пересекающимися цитатами. Возвращает число
-    поглощённых находок.
+    Склеиваются находки об одних и тех же требованиях (наборы ID пересекаются или оба пусты) с
+    пересекающимися цитатами. Текст поглощённой находки не теряется: он сохраняется в main.also и
+    выводится в отчёте под основной находкой. Две находки словаря о РАЗНЫХ словах не склеиваются —
+    у каждой свой вопрос аналитику. Возвращает число поглощённых находок.
     """
     live = [f for f in findings if f.status == "kept"]
     # главная находка — самая серьёзная; при равенстве ИИ (богаче текст), затем более ранняя
@@ -335,12 +373,19 @@ def merge_duplicates(findings: list) -> int:
             # противоречие никогда не склеивается с находками другого типа: у него две цитаты
             if (f.type == "contradiction") != (g.type == "contradiction"):
                 continue
-            if set(g.req_ids) == set(f.req_ids) and _overlap(g.quotes, f.quotes):
+            if f.source == "rule" and g.source == "rule" and normalize(f.problem) != normalize(g.problem):
+                continue
+            same_place = (set(g.req_ids) & set(f.req_ids)) or (not g.req_ids and not f.req_ids)
+            if same_place and _overlap(g.quotes, f.quotes):
                 target = g
                 break
         if target is None:
             groups.append(f)
             continue
+        if normalize(f.problem) != normalize(target.problem) and \
+                all(normalize(f.problem) != normalize(p) for _, p in target.also):
+            target.also.append(("; ".join(f.principles), f.problem))
+        target.req_ids = list(dict.fromkeys(target.req_ids + f.req_ids))
         target.principles = list(dict.fromkeys(target.principles + f.principles))
         target.agents = list(dict.fromkeys(target.agents + f.agents))
         for q in f.questions:

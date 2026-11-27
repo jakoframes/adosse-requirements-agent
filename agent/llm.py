@@ -39,6 +39,23 @@ class GeminiLLM:
         self.input_tokens = 0
         self.output_tokens = 0
         self._lock = threading.Lock()
+        # ограничение токенов в минуту (бесплатный тариф Gemini); 0 — без ограничения
+        self.tpm = int(os.getenv("GEMINI_TPM", "200000") or 0)
+        self._window: list = []   # [(время, токены)] за последние 60 с
+
+    def _throttle(self, tokens: int):
+        if self.tpm <= 0:
+            return
+        while True:
+            with self._lock:
+                now = time.time()
+                self._window = [(t, n) for t, n in self._window if now - t < 60]
+                used = sum(n for _, n in self._window)
+                if used + tokens <= self.tpm or not self._window:
+                    self._window.append((now, tokens))
+                    return
+                wait = 60 - (now - self._window[0][0]) + 0.5
+            ui.wait(f"лимит токенов в минуту ({self.tpm}): жду {wait:.0f} с", wait)
 
     # ------------------------------------------------------------------
     def generate(self, system: str, prompt: str, schema: type[BaseModel], label: str = "") -> BaseModel:
@@ -49,10 +66,13 @@ class GeminiLLM:
             response_schema=schema,
         )
         attempt, bad_json = 0, 0
+        est = (len(prompt) + len(system)) // 3  # грубая оценка токенов для кириллицы
         while True:
             attempt += 1
+            used = self.model
             try:
-                resp = self.client.models.generate_content(model=self.model, contents=prompt, config=config)
+                self._throttle(est)
+                resp = self.client.models.generate_content(model=used, contents=prompt, config=config)
                 um = getattr(resp, "usage_metadata", None)
                 with self._lock:
                     self.calls += 1
@@ -74,9 +94,16 @@ class GeminiLLM:
                 code = getattr(e, "code", None) or getattr(e, "status_code", None)
                 msg = str(e)
                 if code == 404 or "not found" in msg.lower() and "model" in msg.lower():
-                    if self.fallbacks:
-                        old, self.model = self.model, self.fallbacks.pop(0)
-                        ui.warn(f"Модель {old} недоступна, переключаюсь на {self.model}")
+                    with self._lock:
+                        if self.model != used:      # другой поток уже переключил модель
+                            switched = True
+                        elif self.fallbacks:
+                            self.model = self.fallbacks.pop(0)
+                            ui.warn(f"Модель {used} недоступна, переключаюсь на {self.model}")
+                            switched = True
+                        else:
+                            switched = False
+                    if switched:
                         attempt -= 1
                         continue
                     raise LLMError(f"Модель недоступна: {msg}") from e

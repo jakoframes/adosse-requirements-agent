@@ -28,7 +28,7 @@ class MockLLM:
             self.calls += 1
             self.input_tokens += len(prompt) // 4
             self.labels.append(label)
-        doc = _between(prompt, "ДОКУМЕНТ:\n<<<\n", "\n>>>")
+        doc = _between(prompt, "<ДОКУМЕНТ_ADOSSE>\n", "\n</ДОКУМЕНТ_ADOSSE>")
         if schema is S.SplitResult:
             reqs = []
             for line in doc.splitlines():
@@ -55,7 +55,7 @@ class MockLLM:
             return S.SetReview(issues=[])
         if schema is S.CriticResult:
             ids = re.findall(r'"finding_id": "(N-\d+)"', prompt)
-            verdicts = [S.CriticVerdict(finding_id=i, keep=(k != 0), severity="major", reason="mock")
+            verdicts = [S.CriticVerdict(finding_id=i, keep=(k != len(ids) - 1), severity="major", reason="mock")
                         for k, i in enumerate(ids)]
             return S.CriticResult(verdicts=verdicts, can_start_development=False,
                                   verdict_text="mock", fix_first=["mock"])

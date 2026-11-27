@@ -1,6 +1,7 @@
 """Понятный вывод в консоль (для демо): шаги конвейера, прогресс, предупреждения."""
 
 import sys
+import threading
 import time
 
 from rich.console import Console
@@ -42,8 +43,19 @@ def bad(msg: str):
     console.print(f"   [red]✗[/red] {msg}")
 
 
+_live = threading.Lock()
+
+
 def wait(msg: str, seconds: float):
-    with console.status(f"[yellow]{msg}[/yellow]"):
+    # rich допускает только один живой статус; параллельные агенты ждут с обычной строкой
+    if _live.acquire(blocking=False):
+        try:
+            with console.status(f"[yellow]{msg}[/yellow]"):
+                time.sleep(seconds)
+        finally:
+            _live.release()
+    else:
+        console.print(f"   [yellow]…[/yellow] {msg}")
         time.sleep(seconds)
 
 

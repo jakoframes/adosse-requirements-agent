@@ -51,6 +51,8 @@ def _finding_block(f, reqs_by_id, page_known) -> list:
     for q in f.quotes:
         out.append(f"- **Цитата:** «{clean_inline(q)}»")
     out.append(f"- **Почему это дефект:** {clean_inline(f.problem)}")
+    for refs, text in f.also:
+        out.append(f"  - *Также ({_esc(refs)}):* {clean_inline(text, 400)}")
     if f.suggestion:
         out.append(f"- **Предлагаемая формулировка:** {clean_inline(f.suggestion)}")
     if f.questions:

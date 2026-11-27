@@ -10,32 +10,75 @@
 import re
 from dataclasses import dataclass
 
-# категория -> (регулярное выражение, что не так, критерий)
-VAGUE = {
-    "субъективная оценка": (
-        r"\b(удобн\w*|интуитивн\w*|понятн\w*|дружелюбн\w*|красив\w*|современн\w*|простой|простого|просто)\b",
-        "субъективное слово: каждый понимает его по-своему, проверить объективно нельзя", "VERIFIABLE"),
-    "неопределённая скорость/качество": (
-        r"\b(быстр\w*|своевременн\w*|оперативн\w*|мгновенн\w*|незамедлительн\w*|достаточн\w*|значительн\w*|"
-        r"приемлем\w*|разумн\w*|надлежащ\w*|эффективн\w*|надёжн\w*|надежн\w*)\b",
-        "неизмеримая характеристика: не задано число, единица и способ измерения", "UNAMBIGUOUS"),
-    "открытое перечисление": (
-        r"(\bи т\.\s?[дп]\.?|\bи др\.|\bи далее\b|\bи прочее\b|\bи так далее\b|\bно не ограничива\w*)",
-        "открытый список: неизвестно, что ещё входит в перечисление, его нельзя проверить полностью", "COMPLETE"),
-    "лазейка": (
-        r"(\bпри необходимости\b|\bпо возможности\b|\bесли возможно\b|\bесли применимо\b|\bкак правило\b|"
-        r"\bпо усмотрению\b|\bв случае необходимости\b|\bи/или\b)",
-        "лазейка: условие не определено, исполнитель может трактовать его в свою пользу", "UNAMBIGUOUS"),
-    "превосходная степень": (
-        r"\b(наилучш\w*|оптимальн\w*|максимально|как можно\s+\w+)\b",
-        "превосходная степень без измеримой цели", "VERIFIABLE"),
-    "абсолютное утверждение": (
-        r"(\bвсегда\b|\bникогда\b|\b100\s?%)",
-        "абсолютное утверждение: на практике недостижимо или не проверяется без оговорок", "FEASIBLE"),
-    "неопределённое количество": (
-        r"\b(несколько|некоторы\w*|многи\w*|ряд\s+\w+|большинств\w*)\b",
-        "неопределённое количество: не задано конкретное число", "UNAMBIGUOUS"),
-}
+from .vague_dictionary import CATEGORIES, ENTRIES
+
+# Сильные категории: слово почти всегда делает требование непроверяемым — сразу находка правила
+# (её потом перепроверяет Критик). Слабые категории (местоимения, отрицания, «все», «может»,
+# пассив, сравнения) часто законны — их не выносим в отчёт вслепую, а отдаём агенту
+# ISO 29148 п. 5.2.7 как кандидатов, чтобы он решил по контексту.
+STRONG = {"superlative", "subjective", "vague_modifier", "open_ended", "loophole", "incomplete_reference",
+          "time_vague", "quantity_vague", "quality_vague", "fintech"}
+CRITERION = {"superlative": "VERIFIABLE", "subjective": "VERIFIABLE", "vague_modifier": "UNAMBIGUOUS",
+             "open_ended": "COMPLETE", "loophole": "UNAMBIGUOUS", "incomplete_reference": "COMPLETE",
+             "time_vague": "VERIFIABLE", "quantity_vague": "UNAMBIGUOUS", "quality_vague": "VERIFIABLE",
+             "fintech": "UNAMBIGUOUS"}
+# Слова из слабых категорий, которые в требовании почти всегда дефект: абсолюты и необязательность.
+PROMOTE = re.compile(r"^(всегда|никогда|ни при каких|желательн\w*|рекомендуется|рекомендовано|стара(ть|ет|ются)ся)$", re.I)
+CRITERION.update({"universal": "FEASIBLE", "weak_verb": "UNAMBIGUOUS"})
+
+
+def is_strong(h) -> bool:
+    return h.category in STRONG or bool(PROMOTE.match(h.word.strip()))
+
+
+_COMPILED = [(re.compile(pat, re.I), cat, why, fp) for pat, cat, why, fp in ENTRIES]
+
+# Контексты, в которых слово — часть названия или термина, а не размытая оценка.
+NAME_GUARDS = re.compile(
+    r"(систем\w*\s+быстрых\s+платеж\w*|СБП|«[^»]{0,40}»|\"[^\"]{0,40}\"|"
+    r"эффективн\w+\s+(процентн\w+\s+)?ставк\w*|простой\s+процент|малый\s+бизнес|малого\s+бизнеса|"
+    r"надлежащ\w+\s+проверк\w*|тариф\w*\s+«?стандартн\w*)", re.I)
+NUMBER_AFTER = re.compile(r"^\s*(чем\s+)?[\d\s]*\d")
+
+
+@dataclass
+class DictHit:
+    word: str
+    fragment: str
+    category: str
+    why: str
+    fp_note: str
+    start: int
+
+
+def dictionary_hits(text: str) -> list[DictHit]:
+    """Все совпадения словаря (с защитой от названий, кода и заголовков), по одному на слово+фрагмент."""
+    out, seen = [], set()
+    for pos, line in _lines(text):
+        s = line.strip()
+        if not s or s.startswith(("{", "[", "curl", "`", "#")) or '"message"' in s:
+            continue  # примеры JSON/кода и заголовки разделов — не требования
+        guarded = [(m.start(), m.end()) for m in NAME_GUARDS.finditer(line)]
+        for rx, cat, why, fp in _COMPILED:
+            for m in rx.finditer(line):
+                if any(a <= m.start() < b for a, b in guarded):
+                    continue
+                if cat in ("comparative", "quantity_vague") and NUMBER_AFTER.match(line[m.end():]):
+                    continue  # «не более 10», «больше чем 5» — число задано
+                word = m.group(0).strip()
+                frag = _sentence_around(line, m.start(), m.end())
+                key = (word.lower(), frag)
+                if key in seen or len(frag) < 8:
+                    continue
+                seen.add(key)
+                out.append(DictHit(word, frag, cat, why, fp, pos + m.start()))
+    return out
+
+
+def candidates(text: str) -> list[DictHit]:
+    """Слабые совпадения — кандидаты для проверки агентом-языковедом в контексте."""
+    return [h for h in dictionary_hits(text) if not is_strong(h)]
+
 
 PLACEHOLDER = re.compile(r"(заполня(ются|ется)\b|\bTBD\b|\bTODO\b|не заполнен\w*|уточнить позже|\?\?\?)", re.I)
 EMPTY_FIELD = re.compile(r"^(?P<label>[^\n:|]{2,40}?)\s*[:|]\s*[—–-]\s*\.?\s*$")
@@ -83,26 +126,20 @@ def run(text: str) -> list[RuleHit]:
     hits: list[RuleHit] = []
     seen = set()
 
-    # 1. размытые формулировки
-    for _, line in _lines(text):
-        s = line.strip()
-        if not s or s.startswith(("{", "[", "curl", "`")) or '"message"' in s:
-            continue  # примеры JSON/кода — не требования
-        for cat, (rx, why, crit) in VAGUE.items():
-            for m in re.finditer(rx, line, re.I):
-                word = m.group(0)
-                frag = _sentence_around(line, m.start(), m.end())
-                key = (word.lower(), frag)
-                if key in seen or len(frag) < 8:
-                    continue
-                seen.add(key)
-                hits.append(RuleHit(
-                    rule=f"Словарь ISO 29148 п. 5.2.7: {cat}",
-                    criterion=crit, severity="major", quotes=[frag],
-                    problem=f"«{word}» — {why}.",
-                    suggestion=f"Заменить «{word}» измеримым условием: конкретное значение, единица измерения и способ проверки.",
-                    questions=[f"Что конкретно означает «{word}» во фрагменте «{frag[:80]}»? Укажите измеримое значение или полный перечень."],
-                ))
+    # 1. размытые формулировки (сильные категории словаря)
+    for h in dictionary_hits(text):
+        if not is_strong(h):
+            continue
+        cat_name, cat_ref = CATEGORIES[h.category]
+        hits.append(RuleHit(
+            rule=f"Словарь: {cat_name.lower()}", ref="ISO 29148 п. 5.2.7",
+            criterion=CRITERION[h.category], severity="major", quotes=[h.fragment],
+            problem=f"«{h.word}» — {h.why.rstrip('.')}.",
+            suggestion=f"Заменить «{h.word}» измеримым условием: конкретное значение, единица измерения и способ проверки"
+                       " (или полный закрытый перечень).",
+            questions=[f"Что конкретно означает «{h.word}» во фрагменте «{h.fragment[:80]}»? "
+                       "Укажите измеримое значение или полный перечень."],
+        ))
 
     # 2. заглушки и незаполненные поля
     for _, line in _lines(text):

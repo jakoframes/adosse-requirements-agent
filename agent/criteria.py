@@ -10,7 +10,7 @@ INDIVIDUAL = {
                   "требование нужно: без него теряется возможность или свойство системы; не дублирует другое"),
     "APPROPRIATE": ("Уместность (нет лишних проектных решений)", "ISO 29148 п. 5.2.5 b",
                     "уровень детализации соответствует уровню документа; требование говорит ЧТО нужно, а не КАК реализовать, если способ не обязателен"),
-    "UNAMBIGUOUS": ("Однозначность", "ISO 29148 п. 5.2.5 c; IEEE 830 п. 4.3.2",
+    "UNAMBIGUOUS": ("Однозначность", "ISO 29148 п. 5.2.5 c, п. 5.2.7; IEEE 830 п. 4.3.2",
                     "допускается ровно одно толкование; нет размытых слов, неопределённых терминов, двусмысленных ссылок"),
     "COMPLETE": ("Полнота", "ISO 29148 п. 5.2.5 d; IEEE 830 п. 4.3.3",
                  "достаточно информации, чтобы реализовать и проверить: заданы условия, значения, единицы, реакция на ошибки и граничные случаи"),
@@ -66,6 +66,8 @@ def norm_criterion(code: str) -> str:
         "COMPLETENESS": "COMPLETE", "CORRECTNESS": "CORRECT", "NECESSITY": "NECESSARY",
         "DESIGN": "APPROPRIATE", "SINGULARITY": "SINGULAR", "FEASIBILITY": "FEASIBLE",
         "COMPREHENSIBLE": "SET_COMPREHENSIBLE", "VALIDATABLE": "SET_VALIDATABLE",
+        "TRACEABILITY": "TRACEABLE", "MODIFIABILITY": "MODIFIABLE", "RANKING": "RANKED", "PRIORITY": "RANKED",
+        "CONFORMANCE": "CONFORMING", "APPROPRIATENESS": "APPROPRIATE", "REDUNDANT": "MODIFIABLE",
     }
     return aliases.get(code, "CORRECT")
 
